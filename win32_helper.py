@@ -10,15 +10,26 @@ kernel32 = ctypes.windll.kernel32
 VK_RETURN = 0x0D
 VK_RIGHT = 0x27
 
+# Modifier flags for RegisterHotKey
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+
+# Maps display name -> (modifiers, vk_code)
 HOTKEY_MAP = {
-    "F2": 0x71,
-    "F3": 0x72,
-    "F4": 0x73,
-    "F6": 0x75,
-    "F7": 0x76,
-    "F8": 0x77,
-    "F9": 0x78,
-    "F10": 0x79,
+    "Ctrl+Space": (MOD_CONTROL, 0x20),
+    "Alt+S": (MOD_ALT, 0x53),
+    "Alt+Q": (MOD_ALT, 0x51),
+    "Ctrl+Shift+S": (MOD_CONTROL | MOD_SHIFT, 0x53),
+    "F2": (0, 0x71),
+    "F3": (0, 0x72),
+    "F4": (0, 0x73),
+    "F6": (0, 0x75),
+    "F7": (0, 0x76),
+    "F8": (0, 0x77),
+    "F9": (0, 0x78),
+    "F10": (0, 0x79),
 }
 
 # SendInput structures (64-bit & 32-bit safe)
@@ -341,13 +352,13 @@ class GlobalHotkeyListener:
 
     def start(self, key_name: str) -> bool:
         self.stop()
-        vk = HOTKEY_MAP.get(key_name, HOTKEY_MAP["F2"])
+        mods, vk = HOTKEY_MAP.get(key_name, HOTKEY_MAP["Ctrl+Space"])
         self._stop_event.clear()
         self._ready_event.clear()
         self._register_ok = False
 
         self._thread = threading.Thread(
-            target=self._run, args=(vk,), daemon=True, name="GlobalHotkeyThread"
+            target=self._run, args=(mods, vk), daemon=True, name="GlobalHotkeyThread"
         )
         self._thread.start()
         self._ready_event.wait(timeout=2.0)
@@ -362,10 +373,9 @@ class GlobalHotkeyListener:
         self._thread = None
         self._thread_id = None
 
-    def _run(self, vk: int) -> None:
+    def _run(self, mods: int, vk: int) -> None:
         self._thread_id = kernel32.GetCurrentThreadId()
-        # MOD_NOREPEAT = 0x4000 prevents repeated triggers if user holds key down
-        ok = bool(user32.RegisterHotKey(None, self._hotkey_id, 0x4000, vk))
+        ok = bool(user32.RegisterHotKey(None, self._hotkey_id, mods | MOD_NOREPEAT, vk))
         self._register_ok = ok
         self._ready_event.set()
         if not ok:

@@ -38,7 +38,7 @@ ALLOWED_EXTENSIONS = {
 
 DEFAULT_CONFIG = {
     "watch_dir": "",
-    "hotkey": "F2",
+    "hotkey": "Ctrl+Space",
     "save_target": None,
     "delay_after_right_ms": 150,
     "dialog_wait_seconds": 5.0,
@@ -254,13 +254,13 @@ class SoHoaApp:
         row_opts.pack(fill="x", pady=(0, 12))
 
         ttk.Label(row_opts, text="Phím tắt:").pack(side="left")
-        self.var_hotkey = tk.StringVar(value="F2")
+        self.var_hotkey = tk.StringVar(value="Ctrl+Space")
         cb_hotkey = ttk.Combobox(
             row_opts,
             textvariable=self.var_hotkey,
             values=list(HOTKEY_MAP.keys()),
             state="readonly",
-            width=6,
+            width=12,
         )
         cb_hotkey.pack(side="left", padx=(6, 16))
         cb_hotkey.bind("<<ComboboxSelected>>", lambda _e: self._on_hotkey_changed())
