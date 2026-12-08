@@ -1,14 +1,43 @@
 import ctypes
 import ctypes.wintypes as wintypes
+import os
+import struct
 import threading
 import time
+import zlib
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+gdi32 = ctypes.windll.gdi32
+shell32 = ctypes.windll.shell32
+
+# --- DPI Awareness (Per-Monitor v2) ---
+def enable_dpi_awareness() -> None:
+    """Enable Per-Monitor v2 DPI awareness so coordinates & screen capture match 1:1 physical pixels."""
+    try:
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
 
 # Virtual-Key Codes
 VK_RETURN = 0x0D
 VK_RIGHT = 0x27
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12  # Alt
 
 # Modifier flags for RegisterHotKey
 MOD_ALT = 0x0001
@@ -16,21 +45,59 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 
-# Maps display name -> (modifiers, vk_code)
-HOTKEY_MAP = {
-    "Ctrl+Space": (MOD_CONTROL, 0x20),
-    "Alt+S": (MOD_ALT, 0x53),
-    "Alt+Q": (MOD_ALT, 0x51),
-    "Ctrl+Shift+S": (MOD_CONTROL | MOD_SHIFT, 0x53),
+MODIFIER_VKS = {
+    0x10, 0x11, 0x12,  # Shift, Ctrl, Alt
+    0xA0, 0xA1,        # LShift, RShift
+    0xA2, 0xA3,        # LCtrl, RCtrl
+    0xA4, 0xA5,        # LAlt, RAlt
+    0x5B, 0x5C,        # LWin, RWin
+}
+
+CTRL_VKS = {0x11, 0xA2, 0xA3}
+
+# Predefined hotkey map (label -> (mods, vk))
+HOTKEY_MAP: dict[str, tuple[int, int]] = {
+    "Ctrl": (0, 0x11),
+    "F1": (0, 0x70),
     "F2": (0, 0x71),
     "F3": (0, 0x72),
     "F4": (0, 0x73),
+    "F5": (0, 0x74),
     "F6": (0, 0x75),
     "F7": (0, 0x76),
     "F8": (0, 0x77),
     "F9": (0, 0x78),
     "F10": (0, 0x79),
+    "F11": (0, 0x7A),
+    "F12": (0, 0x7B),
+    "Ctrl+Space": (MOD_CONTROL, 0x20),
+    "Alt+Space": (MOD_ALT, 0x20),
 }
+
+
+def get_active_modifiers() -> int:
+    """Return bitmask of currently held Ctrl/Alt/Shift modifiers using Win32 GetAsyncKeyState."""
+    mods = 0
+    if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+        mods |= MOD_CONTROL
+    if user32.GetAsyncKeyState(VK_MENU) & 0x8000:
+        mods |= MOD_ALT
+    if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+        mods |= MOD_SHIFT
+    return mods
+
+
+def format_hotkey(mods: int, key_label: str) -> str:
+    parts = []
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    parts.append(key_label)
+    return "+".join(parts)
+
 
 # SendInput structures (64-bit & 32-bit safe)
 INPUT_MOUSE = 0
@@ -65,7 +132,70 @@ IDI_APPLICATION = 32512
 CS_VREDRAW = 0x0001
 CS_HREDRAW = 0x0002
 
+# GDI / Screen capture constants
+SRCCOPY = 0x00CC0020
+BI_RGB = 0
+DIB_RGB_COLORS = 0
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+# Proper 64-bit GDI / User32 prototypes
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.BitBlt.argtypes = [
+    wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.GetDIBits.argtypes = [
+    wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -161,6 +291,361 @@ def click_at(x: int, y: int, restore_cursor: bool = True) -> None:
         user32.SetCursorPos(old_x, old_y)
 
 
+# --- GDI Screen Capture (32-bit BGRA, 0 external libs) ---
+def capture_screen_region(x: int, y: int, w: int, h: int) -> tuple[int, int, bytes]:
+    """Capture screen rectangle (x, y, w, h) as top-down 32-bit BGRA bytes."""
+    w = max(1, int(w))
+    h = max(1, int(h))
+    x = int(x)
+    y = int(y)
+
+    hdc_screen = user32.GetDC(None)
+    if not hdc_screen:
+        return 0, 0, b""
+
+    hdc_mem = None
+    hbmp = None
+    old_obj = None
+    try:
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            return 0, 0, b""
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+        if not hbmp:
+            return 0, 0, b""
+        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+        if not gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY):
+            return 0, 0, b""
+
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # top-down
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = BI_RGB
+
+        buf_size = w * h * 4
+        buf = (ctypes.c_ubyte * buf_size)()
+        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
+        if lines == 0:
+            return 0, 0, b""
+        return w, h, bytes(buf)
+    finally:
+        if hdc_mem and old_obj:
+            gdi32.SelectObject(hdc_mem, old_obj)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
+        if hdc_mem:
+            gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(None, hdc_screen)
+
+
+# --- Pure-Python PNG Writer (zlib + struct) ---
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def save_bgra_as_png(path: str, w: int, h: int, bgra: bytes) -> bool:
+    """Save top-down 32-bit BGRA buffer to a PNG file using pure Python (zlib + struct)."""
+    if w <= 0 or h <= 0 or len(bgra) < w * h * 4:
+        return False
+    rows = bytearray()
+    row_bytes = w * 4
+    for row_idx in range(h):
+        rows.append(0)  # filter type 0 (None)
+        offset = row_idx * row_bytes
+        for col in range(w):
+            p = offset + col * 4
+            b = bgra[p]
+            g = bgra[p + 1]
+            r = bgra[p + 2]
+            rows.append(r)
+            rows.append(g)
+            rows.append(b)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)  # 8-bit RGB
+    idat = zlib.compress(bytes(rows), level=6)
+    png_data = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+    try:
+        with open(path, "wb") as f:
+            f.write(png_data)
+        return True
+    except OSError:
+        return False
+
+
+# --- GDI+ Image Loader (PNG/JPG/BMP -> 32-bit BGRA, 0 external libs) ---
+class _GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [
+        ("GdiplusVersion", wintypes.UINT),
+        ("DebugEventCallback", ctypes.c_void_p),
+        ("SuppressBackgroundThread", wintypes.BOOL),
+        ("SuppressExternalCodecs", wintypes.BOOL),
+    ]
+
+
+class _GpRect(ctypes.Structure):
+    _fields_ = [
+        ("X", ctypes.c_int),
+        ("Y", ctypes.c_int),
+        ("Width", ctypes.c_int),
+        ("Height", ctypes.c_int),
+    ]
+
+
+class _BitmapData(ctypes.Structure):
+    _fields_ = [
+        ("Width", wintypes.UINT),
+        ("Height", wintypes.UINT),
+        ("Stride", ctypes.c_int),
+        ("PixelFormat", ctypes.c_int),
+        ("Scan0", ctypes.c_void_p),
+        ("Reserved", ULONG_PTR),
+    ]
+
+
+_ImageLockModeRead = 1
+_PixelFormat32bppARGB = 0x26200A
+_gdiplus = None
+_gdiplus_token = ULONG_PTR(0)
+_gdiplus_lock = threading.Lock()
+
+
+def _ensure_gdiplus():
+    global _gdiplus, _gdiplus_token
+    with _gdiplus_lock:
+        if _gdiplus is not None:
+            return _gdiplus
+        gdip = ctypes.windll.gdiplus
+        gdip.GdiplusStartup.argtypes = [
+            ctypes.POINTER(ULONG_PTR),
+            ctypes.POINTER(_GdiplusStartupInput),
+            ctypes.c_void_p,
+        ]
+        gdip.GdiplusStartup.restype = ctypes.c_int
+        gdip.GdipCreateBitmapFromFile.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+        gdip.GdipCreateBitmapFromFile.restype = ctypes.c_int
+        gdip.GdipGetImageWidth.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+        gdip.GdipGetImageWidth.restype = ctypes.c_int
+        gdip.GdipGetImageHeight.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+        gdip.GdipGetImageHeight.restype = ctypes.c_int
+        gdip.GdipBitmapLockBits.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_GpRect),
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.POINTER(_BitmapData),
+        ]
+        gdip.GdipBitmapLockBits.restype = ctypes.c_int
+        gdip.GdipBitmapUnlockBits.argtypes = [ctypes.c_void_p, ctypes.POINTER(_BitmapData)]
+        gdip.GdipBitmapUnlockBits.restype = ctypes.c_int
+        gdip.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+        gdip.GdipDisposeImage.restype = ctypes.c_int
+
+        startup_input = _GdiplusStartupInput(1, None, False, False)
+        status = gdip.GdiplusStartup(ctypes.byref(_gdiplus_token), ctypes.byref(startup_input), None)
+        if status != 0:
+            return None
+        _gdiplus = gdip
+        return _gdiplus
+
+
+def load_image_bgra(path: str) -> tuple[int, int, bytes] | None:
+    """Load PNG/JPG/BMP file via gdiplus.dll into top-down 32-bit BGRA bytes."""
+    if not path or not os.path.isfile(path):
+        return None
+    gdip = _ensure_gdiplus()
+    if gdip is None:
+        return None
+
+    bmp = ctypes.c_void_p(0)
+    if gdip.GdipCreateBitmapFromFile(os.path.abspath(path), ctypes.byref(bmp)) != 0 or not bmp.value:
+        return None
+
+    try:
+        w = wintypes.UINT(0)
+        h = wintypes.UINT(0)
+        gdip.GdipGetImageWidth(bmp, ctypes.byref(w))
+        gdip.GdipGetImageHeight(bmp, ctypes.byref(h))
+        width, height = int(w.value), int(h.value)
+        if width <= 0 or height <= 0:
+            return None
+
+        rect = _GpRect(0, 0, width, height)
+        bdata = _BitmapData()
+        if gdip.GdipBitmapLockBits(
+            bmp, ctypes.byref(rect), _ImageLockModeRead, _PixelFormat32bppARGB, ctypes.byref(bdata)
+        ) != 0:
+            return None
+
+        try:
+            stride = abs(int(bdata.Stride))
+            row_bytes = width * 4
+            if stride == row_bytes and bdata.Stride > 0:
+                raw = ctypes.string_at(bdata.Scan0, height * row_bytes)
+                return width, height, raw
+            out = bytearray(height * row_bytes)
+            for row in range(height):
+                src_addr = bdata.Scan0 + row * bdata.Stride
+                out[row * row_bytes : (row + 1) * row_bytes] = ctypes.string_at(src_addr, row_bytes)
+            return width, height, bytes(out)
+        finally:
+            gdip.GdipBitmapUnlockBits(bmp, ctypes.byref(bdata))
+    finally:
+        gdip.GdipDisposeImage(bmp)
+
+
+# --- 2-Step Template Matching (0 external libs) ---
+def _compute_mad_at(
+    hay: bytes,
+    hay_stride: int,
+    cand_x: int,
+    cand_y: int,
+    tpl: bytes,
+    tpl_w: int,
+    tpl_h: int,
+    sample_points: list[tuple[int, int]],
+    max_mad: float,
+) -> float:
+    """Compute Mean Absolute Difference (BGR channels) over sample_points with early exit."""
+    n = len(sample_points)
+    if n == 0:
+        return 255.0
+    max_total = max_mad * n * 3
+    total = 0
+    tpl_stride = tpl_w * 4
+    for sy, sx in sample_points:
+        hp = (cand_y + sy) * hay_stride + (cand_x + sx) * 4
+        tp = sy * tpl_stride + sx * 4
+        diff = (
+            abs(hay[hp] - tpl[tp])
+            + abs(hay[hp + 1] - tpl[tp + 1])
+            + abs(hay[hp + 2] - tpl[tp + 2])
+        )
+        total += diff
+        if total > max_total:
+            return 255.0
+    return total / (n * 3)
+
+
+def find_template_in_region(
+    rx: int,
+    ry: int,
+    rw: int,
+    rh: int,
+    tpl_w: int,
+    tpl_h: int,
+    tpl_bgra: bytes,
+    max_mad: int = 18,
+    allow_mad_scan: bool = True,
+) -> tuple[int, int] | None:
+    """
+    2-step template search in screen region (rx, ry, rw, rh):
+      Step 1: Fast exact 2-pixel anchor search using bytes.find() (~2ms).
+      Step 2: MAD scan (max_mad=18) with step=1 inside the region.
+    Returns screen center (cx, cy) if found, else None.
+    """
+    if rw < tpl_w or rh < tpl_h or tpl_w < 2 or tpl_h < 2:
+        return None
+
+    cw, ch, hay = capture_screen_region(rx, ry, rw, rh)
+    if cw < tpl_w or ch < tpl_h or not hay:
+        return None
+
+    hay_stride = cw * 4
+    tpl_stride = tpl_w * 4
+
+    # Build sparse + dense sample points for verification
+    step_y = max(1, tpl_h // 6)
+    step_x = max(1, tpl_w // 8)
+    samples = [
+        (sy, sx)
+        for sy in range(1, tpl_h - 1, step_y)
+        for sx in range(1, tpl_w - 1, step_x)
+    ]
+    if not samples:
+        samples = [(tpl_h // 2, tpl_w // 2)]
+
+    # Step 1: Fast 2-pixel anchor search via bytes.find()
+    anchor_y = tpl_h // 2
+    anchor_x = max(0, tpl_w // 2 - 1)
+    anchor_off = anchor_y * tpl_stride + anchor_x * 4
+    anchor = tpl_bgra[anchor_off : anchor_off + 8]  # 2 pixels (8 bytes BGRA)
+
+    pos = 0
+    while True:
+        idx = hay.find(anchor, pos)
+        if idx == -1:
+            break
+        pos = idx + 4
+        if idx % 4 != 0:
+            continue
+        pix_idx = idx // 4
+        hy = pix_idx // cw
+        hx = pix_idx % cw
+        cand_x = hx - anchor_x
+        cand_y = hy - anchor_y
+        if 0 <= cand_x <= cw - tpl_w and 0 <= cand_y <= ch - tpl_h:
+            mad = _compute_mad_at(hay, hay_stride, cand_x, cand_y, tpl_bgra, tpl_w, tpl_h, samples, max_mad)
+            if mad <= max_mad:
+                return rx + cand_x + tpl_w // 2, ry + cand_y + tpl_h // 2
+
+    if not allow_mad_scan:
+        return None
+
+    # Step 2: MAD scan with step=1 (fast 4-point prefilter + full sample verification)
+    quick_pts = [
+        (tpl_h // 4, tpl_w // 4),
+        (tpl_h // 4, (tpl_w * 3) // 4),
+        ((tpl_h * 3) // 4, tpl_w // 4),
+        ((tpl_h * 3) // 4, (tpl_w * 3) // 4),
+    ]
+    quick_tpl = [
+        (
+            sy,
+            sx,
+            tpl_bgra[sy * tpl_stride + sx * 4],
+            tpl_bgra[sy * tpl_stride + sx * 4 + 1],
+            tpl_bgra[sy * tpl_stride + sx * 4 + 2],
+        )
+        for sy, sx in quick_pts
+    ]
+    quick_limit = max_mad * len(quick_tpl) * 3 * 1.4
+
+    best_mad = float(max_mad) + 1.0
+    best_pos = None
+    max_y = ch - tpl_h
+    max_x = cw - tpl_w
+
+    for cy in range(0, max_y + 1, 1):
+        row_base = cy * hay_stride
+        for cx in range(0, max_x + 1, 1):
+            q_total = 0
+            for sy, sx, tb, tg, tr in quick_tpl:
+                hp = row_base + sy * hay_stride + (cx + sx) * 4
+                q_total += abs(hay[hp] - tb) + abs(hay[hp + 1] - tg) + abs(hay[hp + 2] - tr)
+                if q_total > quick_limit:
+                    break
+            else:
+                mad = _compute_mad_at(hay, hay_stride, cx, cy, tpl_bgra, tpl_w, tpl_h, samples, best_mad)
+                if mad < best_mad:
+                    best_mad = mad
+                    best_pos = (cx, cy)
+                    if mad <= 4.0:
+                        return rx + cx + tpl_w // 2, ry + cy + tpl_h // 2
+
+    if best_pos is not None and best_mad <= max_mad:
+        bx, by = best_pos
+        return rx + bx + tpl_w // 2, ry + by + tpl_h // 2
+    return None
+
+
 def _get_window_text(hwnd: int) -> str:
     length = user32.GetWindowTextLengthW(hwnd)
     if length <= 0:
@@ -180,6 +665,16 @@ def _get_window_rect(hwnd: int) -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _class_matches(actual: str, want: str) -> bool:
+    """Match window class name; supports WPF HwndWrapper[App.exe;;<GUID>] prefix matching."""
+    if not want:
+        return True
+    if ";;" in want:
+        prefix = want.split(";;", 1)[0] + ";;"
+        return actual.startswith(prefix)
+    return actual == want
 
 
 def inspect_element_at_cursor() -> dict:
@@ -208,8 +703,33 @@ def inspect_element_at_cursor() -> dict:
     }
 
 
+def capture_save_button_template(save_path: str, width: int = 84, height: int = 32) -> dict:
+    """
+    Inspect element at cursor, temporarily move cursor away for 0.08s to capture the button
+    in its normal (non-hovered) state (84x32 around cursor), save as PNG, and restore cursor.
+    """
+    target = inspect_element_at_cursor()
+    x, y = target["abs_x"], target["abs_y"]
+
+    # Move mouse away briefly so button isn't in hover state
+    away_x = max(0, x - 150) if x > 200 else x + 150
+    away_y = max(0, y - 150) if y > 200 else y + 150
+    user32.SetCursorPos(away_x, away_y)
+    time.sleep(0.08)
+
+    cap_x = x - width // 2
+    cap_y = y - height // 2
+    cw, ch, bgra = capture_screen_region(cap_x, cap_y, width, height)
+    user32.SetCursorPos(x, y)
+
+    if cw == width and ch == height and bgra:
+        if save_bgra_as_png(save_path, cw, ch, bgra):
+            target["template_path"] = os.path.abspath(save_path)
+    return target
+
+
 def _find_matching_top_window(target: dict) -> int:
-    """Find a visible top-level window matching target's root_class and root_title."""
+    """Find a visible top-level window matching target's root_class (WPF-aware) and root_title."""
     want_class = target.get("root_class", "")
     want_title = target.get("root_title", "")
     if not want_class and not want_title:
@@ -218,7 +738,7 @@ def _find_matching_top_window(target: dict) -> int:
     # Check foreground window first (fastest and most accurate)
     fg = user32.GetForegroundWindow()
     if fg and user32.IsWindowVisible(fg):
-        if (not want_class or _get_class_name(fg) == want_class) and (
+        if _class_matches(_get_class_name(fg), want_class) and (
             not want_title or _get_window_text(fg) == want_title
         ):
             return fg
@@ -231,7 +751,7 @@ def _find_matching_top_window(target: dict) -> int:
             return True
         cls = _get_class_name(hwnd)
         title = _get_window_text(hwnd)
-        if (not want_class or cls == want_class) and (not want_title or title == want_title):
+        if _class_matches(cls, want_class) and (not want_title or title == want_title):
             found[0] = hwnd
             return False
         return True
@@ -274,50 +794,6 @@ def _find_matching_child_control(root_hwnd: int, target: dict) -> int:
     return found[0]
 
 
-def wait_and_click_target(target: dict, timeout_sec: float = 5.0) -> tuple[bool, str]:
-    """
-    Wait until the learned Save dialog appears, then click the learned button:
-      1. Priority 1: Win32 BM_CLICK on matching child control (100% position-independent).
-      2. Priority 2: Click relative (rel_x, rel_y) inside the matched dialog (works even if moved).
-      3. Priority 3: Fallback to absolute (abs_x, abs_y) if dialog couldn't be matched.
-    """
-    deadline = time.monotonic() + max(0.5, timeout_sec)
-    root_hwnd = 0
-
-    while time.monotonic() < deadline:
-        root_hwnd = _find_matching_top_window(target)
-        if root_hwnd:
-            # Small settle delay so dialog finishes rendering controls
-            time.sleep(0.08)
-            break
-        time.sleep(0.05)
-
-    if root_hwnd:
-        # Priority 1: Direct Win32 control click (BM_CLICK)
-        if target.get("is_child_control"):
-            ctrl_hwnd = _find_matching_child_control(root_hwnd, target)
-            if ctrl_hwnd:
-                user32.SendMessageW(ctrl_hwnd, BM_CLICK, 0, 0)
-                label = target.get("ctrl_text") or target.get("ctrl_class") or f"ID={target.get('ctrl_id')}"
-                return True, f"Bắt sự kiện cửa sổ & bấm trực tiếp nút [{label}] (BM_CLICK)"
-
-        # Priority 2: Window-relative click (immune to window movement)
-        left, top, _, _ = _get_window_rect(root_hwnd)
-        rx = left + int(target.get("rel_x", 0))
-        ry = top + int(target.get("rel_y", 0))
-        click_at(rx, ry, restore_cursor=True)
-        return True, f"Bắt sự kiện cửa sổ '{target.get('root_title', '')}' & click theo vị trí tương đối ({rx}, {ry})"
-
-    # Priority 3: Fallback to absolute coordinates
-    abs_x = target.get("abs_x")
-    abs_y = target.get("abs_y")
-    if abs_x is not None and abs_y is not None:
-        click_at(abs_x, abs_y, restore_cursor=True)
-        return True, f"Không thấy cửa sổ khớp sau {timeout_sec:.1f}s → fallback click tọa độ ({abs_x}, {abs_y})"
-
-    return False, "Chưa học nút Lưu!"
-
-
 def force_foreground(hwnd: int) -> None:
     """Reliably bring a window to the foreground on Windows."""
     if not hwnd:
@@ -338,8 +814,94 @@ def force_foreground(hwnd: int) -> None:
         pass
 
 
+def wait_and_click_target(target: dict, timeout_sec: float = 5.0) -> tuple[bool, str]:
+    """
+    Wait until the learned Save dialog appears, then click the learned button:
+      1. BM_CLICK on matching child control (if Win32 child control).
+      2. Image template search inside matched window (or full screen) -> force_foreground -> click_at.
+      3. Window-relative coordinates (rel_x, rel_y).
+      4. Fallback to absolute coordinates (abs_x, abs_y).
+    """
+    deadline = time.monotonic() + max(0.5, timeout_sec)
+    root_hwnd = 0
+
+    tpl_path = target.get("template_path", "")
+    tpl_data = load_image_bgra(tpl_path) if tpl_path else None
+
+    while time.monotonic() < deadline:
+        root_hwnd = _find_matching_top_window(target)
+        if root_hwnd:
+            time.sleep(0.08)
+            break
+        # If no window metadata was saved (e.g. custom image only), try fast screen search
+        if tpl_data and not target.get("root_class") and not target.get("root_title"):
+            vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+            vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+            vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) or user32.GetSystemMetrics(SM_CXSCREEN)
+            vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN) or user32.GetSystemMetrics(SM_CYSCREEN)
+            pos = find_template_in_region(vx, vy, vw, vh, tpl_data[0], tpl_data[1], tpl_data[2], max_mad=18, allow_mad_scan=False)
+            if pos:
+                click_at(pos[0], pos[1], restore_cursor=True)
+                return True, f"Tìm thấy ảnh nút Lưu toàn màn hình tại {pos}"
+        time.sleep(0.05)
+
+    if root_hwnd:
+        # Priority 1: Direct Win32 control click (BM_CLICK)
+        if target.get("is_child_control"):
+            ctrl_hwnd = _find_matching_child_control(root_hwnd, target)
+            if ctrl_hwnd:
+                user32.SendMessageW(ctrl_hwnd, BM_CLICK, 0, 0)
+                label = target.get("ctrl_text") or target.get("ctrl_class") or f"ID={target.get('ctrl_id')}"
+                return True, f"Bấm trực tiếp nút [{label}] (BM_CLICK)"
+
+        # Priority 2: Image template search inside window
+        if tpl_data:
+            force_foreground(root_hwnd)
+            time.sleep(0.05)
+            left, top, right, bottom = _get_window_rect(root_hwnd)
+            w, h = right - left, bottom - top
+            pos = find_template_in_region(left, top, w, h, tpl_data[0], tpl_data[1], tpl_data[2], max_mad=18, allow_mad_scan=True)
+            if pos:
+                click_at(pos[0], pos[1], restore_cursor=True)
+                return True, f"Tìm ảnh nút Lưu trong cửa sổ & click tại {pos}"
+
+        # Priority 3: Window-relative click (immune to window movement)
+        if target.get("rel_x") is not None and target.get("rel_y") is not None:
+            force_foreground(root_hwnd)
+            time.sleep(0.04)
+            left, top, _, _ = _get_window_rect(root_hwnd)
+            rx = left + int(target.get("rel_x", 0))
+            ry = top + int(target.get("rel_y", 0))
+            click_at(rx, ry, restore_cursor=True)
+            return True, f"Click theo vị trí tương đối ({rx}, {ry})"
+
+    # Priority 2b: Full-screen image search if window not matched
+    if tpl_data:
+        vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) or user32.GetSystemMetrics(SM_CXSCREEN)
+        vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN) or user32.GetSystemMetrics(SM_CYSCREEN)
+        pos = find_template_in_region(vx, vy, vw, vh, tpl_data[0], tpl_data[1], tpl_data[2], max_mad=18, allow_mad_scan=False)
+        if pos:
+            click_at(pos[0], pos[1], restore_cursor=True)
+            return True, f"Tìm ảnh nút Lưu toàn màn hình & click tại {pos}"
+
+    # Priority 4: Fallback to absolute coordinates
+    abs_x = target.get("abs_x")
+    abs_y = target.get("abs_y")
+    if abs_x is not None and abs_y is not None:
+        click_at(abs_x, abs_y, restore_cursor=True)
+        return True, f"Fallback click tọa độ ({abs_x}, {abs_y})"
+
+    return False, "Chưa học nút Lưu!"
+
+
 class GlobalHotkeyListener:
-    """Listens for a single global hotkey in a background thread using RegisterHotKey."""
+    """
+    Listens for a global hotkey in a background thread.
+    Supports standalone 'Ctrl' (mods=0, vk=0x11) via GetAsyncKeyState polling (20ms),
+    triggering only on a clean press+release within < 0.8s with no other key pressed.
+    """
 
     def __init__(self, callback):
         self._callback = callback
@@ -350,15 +912,15 @@ class GlobalHotkeyListener:
         self._register_ok = False
         self._hotkey_id = 1
 
-    def start(self, key_name: str) -> bool:
+    def start(self, mods: int, vk: int) -> bool:
         self.stop()
-        mods, vk = HOTKEY_MAP.get(key_name, HOTKEY_MAP["Ctrl+Space"])
         self._stop_event.clear()
         self._ready_event.clear()
         self._register_ok = False
 
+        target_fn = self._run_standalone_ctrl if (mods == 0 and vk == VK_CONTROL) else self._run_register_hotkey
         self._thread = threading.Thread(
-            target=self._run, args=(mods, vk), daemon=True, name="GlobalHotkeyThread"
+            target=target_fn, args=(mods, vk), daemon=True, name="GlobalHotkeyThread"
         )
         self._thread.start()
         self._ready_event.wait(timeout=2.0)
@@ -373,7 +935,47 @@ class GlobalHotkeyListener:
         self._thread = None
         self._thread_id = None
 
-    def _run(self, mods: int, vk: int) -> None:
+    def _any_other_key_down(self) -> bool:
+        # Check common keyboard VKs (0x08..0xFE) excluding Ctrl VKs
+        for vk in range(0x08, 0xFF):
+            if vk in CTRL_VKS:
+                continue
+            if user32.GetAsyncKeyState(vk) & 0x8000:
+                return True
+        return False
+
+    def _run_standalone_ctrl(self, _mods: int, _vk: int) -> None:
+        self._thread_id = kernel32.GetCurrentThreadId()
+        self._register_ok = True
+        self._ready_event.set()
+
+        ctrl_down = False
+        down_time = 0.0
+        other_pressed = False
+
+        while not self._stop_event.is_set():
+            is_down = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+            if is_down:
+                if not ctrl_down:
+                    ctrl_down = True
+                    down_time = time.monotonic()
+                    other_pressed = self._any_other_key_down()
+                elif not other_pressed:
+                    if self._any_other_key_down():
+                        other_pressed = True
+            else:
+                if ctrl_down:
+                    elapsed = time.monotonic() - down_time
+                    ctrl_down = False
+                    if not other_pressed and elapsed < 0.8:
+                        try:
+                            self._callback()
+                        except Exception:
+                            pass
+                    other_pressed = False
+            time.sleep(0.02)
+
+    def _run_register_hotkey(self, mods: int, vk: int) -> None:
         self._thread_id = kernel32.GetCurrentThreadId()
         ok = bool(user32.RegisterHotKey(None, self._hotkey_id, mods | MOD_NOREPEAT, vk))
         self._register_ok = ok
@@ -397,8 +999,6 @@ class GlobalHotkeyListener:
 
 
 # --- Native Win32 System Tray Icon (zero external dependencies) ---
-shell32 = ctypes.windll.shell32
-
 LRESULT = ctypes.c_int64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
