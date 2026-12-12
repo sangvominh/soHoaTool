@@ -79,18 +79,25 @@ class StatsManager:
 
     def summarize_entries(self, entries: list[dict], price_per_case: int = DEFAULT_PRICE_PER_CASE) -> dict:
         """Compute unique cases, subfolders, files, earnings, and speed metrics for a list of entries."""
-        unique_cases = {str(e.get("case_code", "")).strip() for e in entries if e.get("case_code")}
-        unique_subfolders = {
-            (str(e.get("case_code", "")).strip(), str(e.get("subfolder", "")).strip())
-            for e in entries
-            if e.get("subfolder")
-        }
+        unique_cases = set()
+        unique_subfolders = set()
+        total_files = 0
+        timestamps = []
+        for entry in entries:
+            code = entry.get("case_code", "")
+            sub = entry.get("subfolder")
+            normalized_code = str(code).strip()
+            if code:
+                unique_cases.add(normalized_code)
+            if sub:
+                unique_subfolders.add((normalized_code, str(sub).strip()))
+            total_files += int(entry.get("files", 0))
+            if "ts" in entry:
+                timestamps.append(float(entry["ts"]))
+
         num_cases = len(unique_cases)
         num_subfolders = len(unique_subfolders) if unique_subfolders else len(entries)
-        total_files = sum(int(e.get("files", 0)) for e in entries)
         earnings = num_cases * int(price_per_case)
-
-        timestamps = [float(e["ts"]) for e in entries if "ts" in e]
         active_sec = self.compute_active_seconds(timestamps)
         active_hours = active_sec / 3600.0
         active_minutes = active_sec / 60.0

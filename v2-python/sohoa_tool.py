@@ -90,9 +90,10 @@ def list_loose_scan_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return files
     try:
-        for entry in directory.iterdir():
-            if entry.is_file() and entry.suffix.lower() in ALLOWED_EXTENSIONS:
-                files.append(entry)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_file() and os.path.splitext(entry.name)[1].lower() in ALLOWED_EXTENSIONS:
+                    files.append(Path(entry.path))
     except OSError:
         pass
     return files

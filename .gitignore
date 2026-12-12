@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
-config.json
+v3-rust/target/
+v4-rust/target/
+**/config.json
+**/stats_log.jsonl
+**/save_btn.png
